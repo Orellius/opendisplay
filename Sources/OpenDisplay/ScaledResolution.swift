@@ -47,13 +47,36 @@ final class ScaledResolution {
     private var backstop: DispatchSourceTimer?
     private var activity: NSObjectProtocol?
 
-    private(set) var active: ScaledOption?
-    private(set) var awaitingConfirm = false
+    private var _active: ScaledOption?
+    private var _awaitingConfirm = false
+    private var _onAutoRevert: (() -> Void)?
+    private var _onTeardown: (() -> Void)?
+
+    var active: ScaledOption? {
+        lock.lock(); defer { lock.unlock() }
+        return _active
+    }
+
+    var awaitingConfirm: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return _awaitingConfirm
+    }
 
     /// Fired when the countdown expires and the change is rolled back, so the UI resettles.
-    var onAutoRevert: (() -> Void)?
+    var onAutoRevert: (() -> Void)? {
+        get { lock.lock(); defer { lock.unlock() }; return _onAutoRevert }
+        set { lock.lock(); _onAutoRevert = newValue; lock.unlock() }
+    }
+
     /// Internal hook invoked when teardown executes (used for deterministic unit tests).
-    var onTeardown: (() -> Void)?
+    var onTeardown: (() -> Void)? {
+        get { lock.lock(); defer { lock.unlock() }; return _onTeardown }
+        set { lock.lock(); _onTeardown = newValue; lock.unlock() }
+    }
+
+    deinit {
+        teardown(restoringMode: true)
+    }
 
     // The framebuffer the virtual display advertises. hiDPI = 1 doubles the looks-like
     // size, so the largest offerable option is half of this on each axis. 8K is what the
@@ -87,12 +110,15 @@ final class ScaledResolution {
     /// settled or failed; registration is asynchronous, so this cannot be synchronous.
     func apply(_ option: ScaledOption, to real: CGDirectDisplayID, onResult: @escaping (Bool) -> Void) {
         teardown(restoringMode: true)
+        let savedMode = CGDisplayCopyDisplayMode(real)
+        lock.lock()
         realID = real
-        restoreMode = CGDisplayCopyDisplayMode(real)
+        restoreMode = savedMode
+        lock.unlock()
         // Carry the panel's refresh rate onto the virtual mode so the mirror set is not
         // pinned to 60 Hz. UNVERIFIED above 60: the private API accepts the value, but
         // whether the mirror actually runs at it has not been measured.
-        let hz = CGDisplayCopyDisplayMode(real)?.refreshRate ?? 60
+        let hz = savedMode?.refreshRate ?? 60
         let mode = CGVirtualDisplayMode(
             width: UInt(option.looksW),
             height: UInt(option.looksH),
@@ -116,20 +142,28 @@ final class ScaledResolution {
         settings.hiDPI = 1
         settings.modes = [mode]
         guard display.apply(settings) else { onResult(false); return }
+        lock.lock()
         handle = display
         virtualID = display.displayID
+        lock.unlock()
 
         // The display registers asynchronously and boots at a 1x mode; poll until the
         // HiDPI variant exists rather than guessing a delay that is wrong on a busy box.
         waitForHiDPI(on: display.displayID, looksW: option.looksW, tries: 12) { [weak self] found in
             guard let self else { onResult(false); return }
-            guard let found, SkyLight.setMode(found, on: self.virtualID),
-                  Self.mirror(self.realID, onto: self.virtualID) else {
+            self.lock.lock()
+            let targetReal = self.realID
+            let targetVirtual = self.virtualID
+            self.lock.unlock()
+            guard let found, SkyLight.setMode(found, on: targetVirtual),
+                  Self.mirror(targetReal, onto: targetVirtual) else {
                 self.teardown(restoringMode: true)
                 onResult(false)
                 return
             }
-            self.active = option
+            self.lock.lock()
+            self._active = option
+            self.lock.unlock()
             // The panel is a mirror slave now, so the GPU cursor plane no longer reaches it
             // and the pointer vanishes, games worst of all. Put it on the software path.
             SoftwareCursor.force()
@@ -144,7 +178,7 @@ final class ScaledResolution {
         backstop?.cancel(); backstop = nil
         if let activity { ProcessInfo.processInfo.endActivity(activity) }
         activity = nil
-        awaitingConfirm = false
+        _awaitingConfirm = false
         lock.unlock()
     }
 
@@ -162,7 +196,7 @@ final class ScaledResolution {
     /// topology. UI notifications (`onAutoRevert`) are dispatched to main best-effort.
     func arm(after seconds: TimeInterval = Double(ScaledResolution.confirmWindow)) {
         lock.lock()
-        awaitingConfirm = true
+        _awaitingConfirm = true
         backstop?.cancel()
         backstop = nil
         if let existing = activity {
@@ -178,12 +212,12 @@ final class ScaledResolution {
         src.setEventHandler { [weak self] in
             guard let self else { return }
             self.lock.lock()
-            guard self.awaitingConfirm else {
+            guard self._awaitingConfirm else {
                 self.lock.unlock()
                 return
             }
             let teardownCallback = self.teardownLocked(restoringMode: true)
-            let uiCallback = self.onAutoRevert
+            let uiCallback = self._onAutoRevert
             self.lock.unlock()
 
             teardownCallback?()
@@ -210,8 +244,8 @@ final class ScaledResolution {
         backstop?.cancel(); backstop = nil
         if let activity { ProcessInfo.processInfo.endActivity(activity) }
         activity = nil
-        let hadState = awaitingConfirm || handle != nil || active != nil || restoreMode != nil
-        awaitingConfirm = false
+        let hadState = _awaitingConfirm || handle != nil || _active != nil || restoreMode != nil
+        _awaitingConfirm = false
         if handle != nil {
             SoftwareCursor.restore()   // the panel drives its own pipe again, hardware cursor is fine
             if realID != 0 {
@@ -224,8 +258,8 @@ final class ScaledResolution {
             _ = SkyLight.setMode(restoreMode, on: realID)
         }
         restoreMode = nil
-        active = nil
-        return hadState ? onTeardown : nil
+        _active = nil
+        return hadState ? _onTeardown : nil
     }
 
     private func waitForHiDPI(
