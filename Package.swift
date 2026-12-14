@@ -6,6 +6,7 @@ let package = Package(
     platforms: [.macOS(.v14)],
     targets: [
         .target(name: "MPBridge", path: "Sources/MPBridge"),
-        .executableTarget(name: "OpenDisplay", dependencies: ["MPBridge"], path: "Sources/OpenDisplay")
+        .executableTarget(name: "OpenDisplay", dependencies: ["MPBridge"], path: "Sources/OpenDisplay"),
+        .testTarget(name: "OpenDisplayTests", dependencies: ["OpenDisplay"], path: "Tests/OpenDisplayTests")
     ]
 )

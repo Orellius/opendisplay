@@ -38,11 +38,12 @@ final class ScaledResolution {
     /// read a dialog on a screen that just went wrong.
     static let confirmWindow = 10
 
+    private let lock = NSLock()
+    private let revertQueue = DispatchQueue(label: "com.orellius.opendisplay.scaled.revert", qos: .userInitiated)
     private var handle: CGVirtualDisplay?
     private var virtualID: CGDirectDisplayID = 0
     private var realID: CGDirectDisplayID = 0
     private var restoreMode: CGDisplayMode?
-    private var timer: Timer?
     private var backstop: DispatchSourceTimer?
     private var activity: NSObjectProtocol?
 
@@ -51,6 +52,8 @@ final class ScaledResolution {
 
     /// Fired when the countdown expires and the change is rolled back, so the UI resettles.
     var onAutoRevert: (() -> Void)?
+    /// Internal hook invoked when teardown executes (used for deterministic unit tests).
+    var onTeardown: (() -> Void)?
 
     // The framebuffer the virtual display advertises. hiDPI = 1 doubles the looks-like
     // size, so the largest offerable option is half of this on each axis. 8K is what the
@@ -137,60 +140,83 @@ final class ScaledResolution {
 
     /// Keep the current scaled mode: cancels the revert countdown.
     func confirm() {
-        timer?.invalidate(); timer = nil
+        lock.lock()
         backstop?.cancel(); backstop = nil
         if let activity { ProcessInfo.processInfo.endActivity(activity) }
         activity = nil
         awaitingConfirm = false
+        lock.unlock()
     }
 
     /// Drop the scaled mode and put the panel back on its own framebuffer.
     func revert() {
-        teardown(restoringMode: true)
+        lock.lock()
+        let callback = teardownLocked(restoringMode: true)
+        lock.unlock()
+        callback?()
     }
 
-    /// Backstop only. The visible countdown in ConfirmRevert normally reverts first; this
-    /// fires a few seconds later and covers the case where the panel never made it to
-    /// screen at all (WindowServer wedged by the topology change, no Space to draw on).
-    /// teardown() is idempotent, so both firing is harmless.
-    private func arm() {
+    /// Arms the auto-revert countdown on a dedicated background queue.
+    /// Executes CoreGraphics teardown directly on the timer queue so App Nap or a
+    /// non-GUI / stalled main run loop can never leave the display stuck in a mirrored
+    /// topology. UI notifications (`onAutoRevert`) are dispatched to main best-effort.
+    func arm(after seconds: TimeInterval = Double(ScaledResolution.confirmWindow)) {
+        lock.lock()
         awaitingConfirm = true
-        timer?.invalidate(); timer = nil
         backstop?.cancel()
-        // App Nap suspends this agent's main run loop seconds after the topology settles,
-        // which stopped both the countdown and this backstop dead and left the mirror up
-        // with nothing left to undo it. Measured 2026-08-11. Two defences: hold an activity
-        // assertion while a change is unconfirmed, and run the timer off a global queue so
-        // it does not depend on the run loop being serviced at all.
+        backstop = nil
+        if let existing = activity {
+            ProcessInfo.processInfo.endActivity(existing)
+        }
+        // Hold an activity assertion while a change is unconfirmed, and run the timer
+        // off a dedicated background queue so it does not depend on the main run loop.
         activity = ProcessInfo.processInfo.beginActivity(
             options: [.userInitiated, .idleSystemSleepDisabled],
             reason: "scaled resolution awaiting confirmation")
-        let src = DispatchSource.makeTimerSource(queue: .global(qos: .userInitiated))
-        src.schedule(deadline: .now() + Double(Self.confirmWindow + 3))
+        let src = DispatchSource.makeTimerSource(queue: revertQueue)
+        src.schedule(deadline: .now() + seconds)
         src.setEventHandler { [weak self] in
-            DispatchQueue.main.async {
-                guard let self else { return }
-                self.teardown(restoringMode: true)
-                self.onAutoRevert?()
+            guard let self else { return }
+            self.lock.lock()
+            guard self.awaitingConfirm else {
+                self.lock.unlock()
+                return
+            }
+            let teardownCallback = self.teardownLocked(restoringMode: true)
+            let uiCallback = self.onAutoRevert
+            self.lock.unlock()
+
+            teardownCallback?()
+            if let uiCallback {
+                DispatchQueue.main.async { uiCallback() }
             }
         }
         src.resume()
         backstop = src
+        lock.unlock()
     }
 
     /// Unmirror first, then release the virtual display. The other order leaves the panel
     /// mirroring a display that no longer exists, which is exactly the black screen this
     /// whole file is built to avoid.
     private func teardown(restoringMode: Bool) {
-        timer?.invalidate()
-        timer = nil
+        lock.lock()
+        let callback = teardownLocked(restoringMode: restoringMode)
+        lock.unlock()
+        callback?()
+    }
+
+    private func teardownLocked(restoringMode: Bool) -> (() -> Void)? {
         backstop?.cancel(); backstop = nil
         if let activity { ProcessInfo.processInfo.endActivity(activity) }
         activity = nil
+        let hadState = awaitingConfirm || handle != nil || active != nil || restoreMode != nil
         awaitingConfirm = false
-        SoftwareCursor.restore()   // the panel drives its own pipe again, hardware cursor is fine
-        if realID != 0, handle != nil {
-            Self.mirror(realID, onto: kCGNullDirectDisplay)
+        if handle != nil {
+            SoftwareCursor.restore()   // the panel drives its own pipe again, hardware cursor is fine
+            if realID != 0 {
+                Self.mirror(realID, onto: kCGNullDirectDisplay)
+            }
         }
         handle = nil
         virtualID = 0
@@ -199,6 +225,7 @@ final class ScaledResolution {
         }
         restoreMode = nil
         active = nil
+        return hadState ? onTeardown : nil
     }
 
     private func waitForHiDPI(

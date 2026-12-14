@@ -72,6 +72,7 @@ final class DisplayModel: ObservableObject {
         refresh()
         scaled.onAutoRevert = { [weak self] in
             guard let self else { return }
+            ConfirmRevert.shared.dismiss()
             self.scaledActive = nil
             self.detectCurrent()
             OSD.text("arrow.uturn.backward", "Reverted")
